@@ -134,6 +134,10 @@ python run_server.py
 - Web UI: http://localhost:8000  
 - OpenAPI docs: http://localhost:8000/docs  
 
+### Claim document uploads
+
+`POST /api/workflow/upload` accepts UTF-8 `.txt` files and text-based `.pdf` files up to 10 MiB. Invalid, encrypted, empty, unsupported, or oversized uploads are rejected. A PDF with no extractable text returns `422` with error code `ocr_required`; scanned PDFs need OCR before they can be processed. The text workflow remains available through `POST /api/workflow/process`.
+
 ---
 
 ## CLI samples

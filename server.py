@@ -5,6 +5,7 @@ sample claim loading, and frontend static serving.
 """
 
 from __future__ import annotations
+from io import BytesIO
 import os
 from pathlib import Path
 from typing import Optional, List
@@ -15,11 +16,15 @@ import json
 from fastapi.responses import HTMLResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel
 from dotenv import load_dotenv
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from src.pipeline import run_pipeline, run_pipeline_stream, resume_pipeline, load_state, list_states
 from src.models.schemas import ClaimState, DecisionOutcome, CaseworkerDecision
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
 app = FastAPI(
     title="Autonomous Enterprise Workflow Agent API",
@@ -47,6 +52,48 @@ class ResumeClaimRequest(BaseModel):
     action: str  # "approve" or "reject"
     notes: Optional[str] = "Approved following caseworker review."
     caseworker_signature: Optional[str] = "Senior Caseworker J. Smith, RN"
+
+
+def _extract_uploaded_text(filename: str, content: bytes) -> str:
+    suffix = Path(filename).suffix.lower()
+    if suffix not in {".txt", ".pdf"}:
+        raise HTTPException(status_code=415, detail="Only .txt and .pdf claim documents are supported.")
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded document is empty.")
+
+    if suffix == ".txt":
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Text documents must use UTF-8 encoding.") from exc
+    else:
+        if b"%PDF-" not in content[:1024]:
+            raise HTTPException(status_code=400, detail="Uploaded PDF is invalid or corrupted.")
+        try:
+            reader = PdfReader(BytesIO(content), strict=True)
+            if reader.is_encrypted:
+                raise HTTPException(status_code=400, detail="Encrypted PDFs are not supported.")
+            if not reader.pages:
+                raise HTTPException(status_code=400, detail="PDF contains no pages.")
+            text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+        except PdfReadError as exc:
+            raise HTTPException(status_code=400, detail="Uploaded PDF is invalid or corrupted.") from exc
+
+        if not text:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "ocr_required",
+                    "message": (
+                        "No selectable text was found. The PDF may be scanned or blank; "
+                        "scanned documents require OCR before claim processing."
+                    ),
+                },
+            )
+
+    if len(text.strip()) < 10:
+        raise HTTPException(status_code=400, detail="Uploaded document contains too little text.")
+    return text
 
 
 @app.get("/api/health")
@@ -101,16 +148,26 @@ async def process_claim_stream(req: ProcessClaimRequest):
 
 @app.post("/api/workflow/upload", response_model=ClaimState)
 async def process_claim_file(file: UploadFile = File(...)):
-    """Uploads a document file (.txt or PDF) and executes workflow."""
+    """Uploads a UTF-8 text or text-based PDF claim and executes the workflow."""
     try:
-        content = await file.read()
-        text = content.decode("utf-8", errors="ignore")
-        if not text or len(text.strip()) < 10:
-            raise HTTPException(status_code=400, detail="Uploaded file is empty or could not be parsed.")
-        state = run_pipeline(text)
-        return state
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"File processing error: {str(e)}")
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
+        if len(content) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded document exceeds the {MAX_UPLOAD_BYTES}-byte limit.",
+            )
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded document must include a filename.")
+        text = _extract_uploaded_text(file.filename, content)
+        try:
+            return run_pipeline(text)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail="Claim workflow failed while processing the uploaded document.",
+            ) from exc
+    finally:
+        await file.close()
 
 
 @app.post("/api/workflow/resume", response_model=ClaimState)
