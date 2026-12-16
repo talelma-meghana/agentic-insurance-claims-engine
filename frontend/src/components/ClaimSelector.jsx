@@ -1,10 +1,20 @@
 import React, { useState } from 'react';
 import { Play, FileText, Upload, Sparkles } from 'lucide-react';
 
-export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loading }) {
+export default function ClaimSelector({
+  samples,
+  onRunClaim,
+  onUploadClaim,
+  onSelectSample,
+  loading,
+  uploadProgress,
+  uploadStatus,
+  requestError
+}) {
   const [selectedSample, setSelectedSample] = useState(null);
+  const [selectedFile, setSelectedFile] = useState(null);
   const [customText, setCustomText] = useState('');
-  const [activeTab, setActiveTab] = useState('preset'); // 'preset' | 'custom'
+  const [activeTab, setActiveTab] = useState('preset');
 
   const handleSelectSample = (sample) => {
     setSelectedSample(sample);
@@ -21,6 +31,18 @@ export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loa
     }
   };
 
+  const handleUpload = () => {
+    if (selectedFile) {
+      onUploadClaim(selectedFile);
+    }
+  };
+
+  const canRun = activeTab === 'preset'
+    ? Boolean(selectedSample)
+    : activeTab === 'custom'
+      ? Boolean(customText.trim())
+      : Boolean(selectedFile);
+
   return (
     <div className="glass-panel" style={{ padding: '20px 24px', marginBottom: '24px' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '16px' }}>
@@ -36,6 +58,7 @@ export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loa
 
         <div style={{ display: 'flex', background: 'rgba(0,0,0,0.2)', padding: '4px', borderRadius: '8px', border: '1px solid var(--border-color)' }}>
           <button
+            disabled={loading}
             onClick={() => setActiveTab('preset')}
             style={{
               padding: '6px 14px',
@@ -51,6 +74,7 @@ export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loa
             Preloaded Scenarios
           </button>
           <button
+            disabled={loading}
             onClick={() => setActiveTab('custom')}
             style={{
               padding: '6px 14px',
@@ -64,6 +88,22 @@ export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loa
             }}
           >
             Custom Text Input
+          </button>
+          <button
+            disabled={loading}
+            onClick={() => setActiveTab('upload')}
+            style={{
+              padding: '6px 14px',
+              borderRadius: '6px',
+              border: 'none',
+              background: activeTab === 'upload' ? 'var(--primary)' : 'transparent',
+              color: activeTab === 'upload' ? '#fff' : 'var(--text-muted)',
+              fontSize: '0.8rem',
+              fontWeight: '600',
+              cursor: 'pointer'
+            }}
+          >
+            PDF / TXT Upload
           </button>
         </div>
       </div>
@@ -110,7 +150,7 @@ export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loa
             );
           })}
         </div>
-      ) : (
+      ) : activeTab === 'custom' ? (
         <div style={{ marginBottom: '16px' }}>
           <textarea
             value={customText}
@@ -131,12 +171,48 @@ export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loa
             }}
           />
         </div>
+      ) : (
+        <div style={{ marginBottom: '16px' }}>
+          <label htmlFor="claim-document-upload" style={{ display: 'block', marginBottom: '8px', color: '#fff', fontWeight: 600 }}>
+            Choose a text-based PDF or UTF-8 text file (maximum 10 MiB)
+          </label>
+          <input
+            id="claim-document-upload"
+            type="file"
+            accept=".pdf,.txt,application/pdf,text/plain"
+            disabled={loading}
+            onChange={(event) => setSelectedFile(event.target.files?.[0] || null)}
+            style={{ color: 'var(--text-muted)', width: '100%' }}
+          />
+          {selectedFile && (
+            <p style={{ marginTop: '10px', color: 'var(--text-muted)', fontSize: '0.82rem' }}>
+              Selected: <strong style={{ color: '#fff' }}>{selectedFile.name}</strong>
+              {' '}({(selectedFile.size / (1024 * 1024)).toFixed(2)} MiB)
+            </p>
+          )}
+          {loading && activeTab === 'upload' && (
+            <div role="status" aria-live="polite" style={{ marginTop: '14px' }}>
+              <p style={{ color: 'var(--cyan)', fontSize: '0.82rem', marginBottom: '6px' }}>
+                {uploadStatus || 'Preparing upload...'}{uploadProgress < 100 ? ` (${uploadProgress}%)` : ''}
+              </p>
+              <progress max="100" value={uploadProgress} style={{ width: '100%' }} />
+            </div>
+          )}
+        </div>
+      )}
+
+      {requestError && (
+        <div role="alert" style={{ marginBottom: '14px', color: '#fecaca', background: 'rgba(244, 63, 94, 0.1)', border: '1px solid rgba(244, 63, 94, 0.35)', borderRadius: '8px', padding: '10px 12px' }}>
+          {requestError}
+        </div>
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
           {activeTab === 'preset' && selectedSample ? (
             <span>Selected: <strong style={{ color: '#fff' }}>{selectedSample.title}</strong> ({selectedSample.content.length} characters)</span>
+          ) : activeTab === 'upload' ? (
+            <span>{uploadStatus || 'Documents are processed locally by the claims API.'}</span>
           ) : (
             <span>Ready to process claim through multi-step agent flow</span>
           )}
@@ -144,12 +220,12 @@ export default function ClaimSelector({ samples, onRunClaim, onSelectSample, loa
 
         <button
           className="btn btn-primary"
-          disabled={loading || (activeTab === 'preset' && !selectedSample) || (activeTab === 'custom' && !customText.trim())}
-          onClick={handleExecute}
+          disabled={loading || !canRun}
+          onClick={activeTab === 'upload' ? handleUpload : handleExecute}
           style={{ opacity: loading ? 0.6 : 1, padding: '10px 24px', fontSize: '0.95rem' }}
         >
-          <Play size={16} />
-          {loading ? 'Agents Executing Live...' : 'Run Agents'}
+          {activeTab === 'upload' ? <Upload size={16} /> : <Play size={16} />}
+          {loading ? (activeTab === 'upload' ? 'Uploading / Processing...' : 'Agents Executing Live...') : activeTab === 'upload' ? 'Upload & Run' : 'Run Agents'}
         </button>
       </div>
     </div>

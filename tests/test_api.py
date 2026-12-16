@@ -3,6 +3,8 @@ Integration tests for FastAPI REST API endpoints.
 """
 
 from io import BytesIO
+from pathlib import Path
+import sys
 
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter
@@ -193,3 +195,41 @@ def test_api_upload_reports_ocr_required_when_pdf_has_no_text():
 
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "ocr_required"
+
+
+def test_api_upload_reports_unavailable_when_ocr_dependencies_are_missing(monkeypatch):
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    pdf_content = BytesIO()
+    writer.write(pdf_content)
+    monkeypatch.setenv("OCR_ENABLED", "true")
+    monkeypatch.setitem(sys.modules, "pypdfium2", None)
+
+    response = client.post(
+        "/api/workflow/upload",
+        files={"file": ("scanned.pdf", pdf_content.getvalue(), "application/pdf")},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "ocr_unavailable"
+
+
+def test_api_upload_processes_text_returned_by_ocr(monkeypatch):
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    pdf_content = BytesIO()
+    writer.write(pdf_content)
+    monkeypatch.setenv("OCR_ENABLED", "true")
+    monkeypatch.setattr(
+        server,
+        "_ocr_scanned_pdf",
+        lambda _: Path("sample_claims/clean_approve.txt").read_text(encoding="utf-8"),
+    )
+
+    response = client.post(
+        "/api/workflow/upload",
+        files={"file": ("scanned.pdf", pdf_content.getvalue(), "application/pdf")},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["extracted_entities"]["claimant_name"] == "Sarah Jenkins"

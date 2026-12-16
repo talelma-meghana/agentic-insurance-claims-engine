@@ -80,20 +80,71 @@ def _extract_uploaded_text(filename: str, content: bytes) -> str:
             raise HTTPException(status_code=400, detail="Uploaded PDF is invalid or corrupted.") from exc
 
         if not text:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "ocr_required",
-                    "message": (
-                        "No selectable text was found. The PDF may be scanned or blank; "
-                        "scanned documents require OCR before claim processing."
-                    ),
-                },
-            )
+            if os.getenv("OCR_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}:
+                text = _ocr_scanned_pdf(content)
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "ocr_required",
+                        "message": (
+                            "No selectable text was found. The PDF may be scanned or blank; "
+                            "set OCR_ENABLED=true and install the optional OCR dependencies to attempt OCR."
+                        ),
+                    },
+                )
+            if not text:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "ocr_no_text",
+                        "message": "OCR completed but did not recognize readable claim text.",
+                    },
+                )
 
     if len(text.strip()) < 10:
         raise HTTPException(status_code=400, detail="Uploaded document contains too little text.")
     return text
+
+
+def _ocr_scanned_pdf(content: bytes) -> str:
+    try:
+        import pypdfium2 as pdfium
+        import pytesseract
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ocr_unavailable",
+                "message": "OCR dependencies are unavailable. Install requirements-ocr.txt and the Tesseract executable.",
+            },
+        ) from exc
+
+    tesseract_cmd = os.getenv("TESSERACT_CMD", "").strip()
+    if tesseract_cmd:
+        pytesseract.pytesseract.tesseract_cmd = tesseract_cmd
+
+    try:
+        document = pdfium.PdfDocument(content)
+        page_text = [
+            pytesseract.image_to_string(page.render(scale=2).to_pil(), lang=os.getenv("OCR_LANGUAGE", "eng"))
+            for page in document
+        ]
+    except pytesseract.TesseractNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ocr_unavailable",
+                "message": "Tesseract was not found. Install it or set TESSERACT_CMD to its executable path.",
+            },
+        ) from exc
+    except (OSError, RuntimeError, ValueError, pytesseract.TesseractError, pdfium.PdfiumError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "ocr_failed", "message": "OCR could not read this PDF."},
+        ) from exc
+
+    return "\n".join(page_text).strip()
 
 
 @app.get("/api/health")

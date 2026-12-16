@@ -17,6 +17,9 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   const [queueMode, setQueueMode] = useState('all'); // 'all' | 'hitl'
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStatus, setUploadStatus] = useState('');
+  const [requestError, setRequestError] = useState('');
 
   useEffect(() => {
     fetchSamples();
@@ -51,6 +54,7 @@ export default function App() {
 
   const handleRunClaim = async (rawText) => {
     setLoading(true);
+    setRequestError('');
     setActiveBackendEvent(null);
     try {
       const res = await fetch('/api/workflow/process-stream', {
@@ -63,9 +67,14 @@ export default function App() {
         throw new Error("Backend agent streaming failed.");
       }
 
+      if (!res.body) {
+        throw new Error("Backend returned no workflow event stream.");
+      }
+
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
+      let streamCompleted = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -90,6 +99,9 @@ export default function App() {
                   message: payload.message,
                   is_completed: payload.event === 'completed'
                 });
+                if (payload.event === 'completed') {
+                  streamCompleted = true;
+                }
               } catch (e) {
                 console.error("Error parsing stream chunk", e);
               }
@@ -98,24 +110,77 @@ export default function App() {
         }
       }
 
+      if (!streamCompleted) {
+        throw new Error('Workflow stream ended before the claim was confirmed complete.');
+      }
       fetchClaims();
     } catch (e) {
       console.error("Error executing workflow stream", e);
-      // Fallback to standard process endpoint if stream unsupported
-      try {
-        const res = await fetch('/api/workflow/process', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ raw_text: rawText })
+      const message = e instanceof Error ? e.message : 'Unknown streaming error.';
+      setRequestError(`Workflow stream failed. The claim was not automatically resubmitted to avoid duplicate processing. ${message}`);
+      fetchClaims();
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUploadClaim = async (file) => {
+    setLoading(true);
+    setRequestError('');
+    setUploadProgress(0);
+    setUploadStatus('Uploading document...');
+    setActiveBackendEvent(null);
+
+    try {
+      const state = await new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+        request.open('POST', '/api/workflow/upload');
+        request.upload.addEventListener('progress', (event) => {
+          if (event.lengthComputable) {
+            setUploadProgress(Math.round((event.loaded / event.total) * 100));
+          }
         });
-        if (res.ok) {
-          const newState = await res.json();
-          setActiveState(newState);
-          fetchClaims();
-        }
-      } catch (err) {
-        alert("Execution error: " + err.message);
-      }
+        request.upload.addEventListener('load', () => {
+          setUploadProgress(100);
+          setUploadStatus('Upload complete. Processing claim...');
+        });
+        request.addEventListener('load', () => {
+          let payload;
+          try {
+            payload = JSON.parse(request.responseText);
+          } catch {
+            reject(new Error('The server returned an unreadable response.'));
+            return;
+          }
+
+          if (request.status < 200 || request.status >= 300) {
+            const detail = payload.detail;
+            reject(new Error(typeof detail === 'string' ? detail : detail?.message || 'Document upload failed.'));
+            return;
+          }
+          resolve(payload);
+        });
+        request.addEventListener('error', () => reject(new Error('Upload failed because the server could not be reached.')));
+        request.addEventListener('abort', () => reject(new Error('Upload was cancelled.')));
+        const formData = new FormData();
+        formData.append('file', file);
+        request.send(formData);
+      });
+
+      setActiveState(state);
+      setActiveBackendEvent({
+        step_index: 5,
+        step_id: 'completed',
+        message: 'Uploaded document processed',
+        is_completed: true
+      });
+      setUploadStatus(state.status === 'pending_human_review'
+        ? 'Processing complete. Caseworker review is required.'
+        : 'Processing complete.');
+      fetchClaims();
+    } catch (error) {
+      setRequestError(error.message);
+      setUploadStatus('Upload or processing failed.');
     } finally {
       setLoading(false);
     }
@@ -152,6 +217,8 @@ export default function App() {
   const handleSelectSample = () => {
     setActiveState(null);
     setActiveBackendEvent(null);
+    setRequestError('');
+    setUploadStatus('');
   };
 
   const openClaimsQueue = (mode) => {
@@ -213,7 +280,16 @@ export default function App() {
       <main style={{ maxWidth: '1440px', margin: '0 auto', padding: '0 24px 40px 24px' }}>
         
         {/* Claim Selector / Document Ingestion */}
-        <ClaimSelector samples={samples} onRunClaim={handleRunClaim} onSelectSample={handleSelectSample} loading={loading} />
+        <ClaimSelector
+          samples={samples}
+          onRunClaim={handleRunClaim}
+          onUploadClaim={handleUploadClaim}
+          onSelectSample={handleSelectSample}
+          loading={loading}
+          uploadProgress={uploadProgress}
+          uploadStatus={uploadStatus}
+          requestError={requestError}
+        />
 
         {/* Clean Ready State Banner before Run Agents is clicked */}
         {!activeState && !loading && (

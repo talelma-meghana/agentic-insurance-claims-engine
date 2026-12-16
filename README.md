@@ -136,7 +136,9 @@ python run_server.py
 
 ### Claim document uploads
 
-`POST /api/workflow/upload` accepts UTF-8 `.txt` files and text-based `.pdf` files up to 10 MiB. Invalid, encrypted, empty, unsupported, or oversized uploads are rejected. A PDF with no extractable text returns `422` with error code `ocr_required`; scanned PDFs need OCR before they can be processed. The text workflow remains available through `POST /api/workflow/process`.
+`POST /api/workflow/upload` accepts UTF-8 `.txt` files and text-based `.pdf` files up to 10 MiB. Invalid, encrypted, empty, unsupported, or oversized uploads are rejected. Scanned PDFs return an explicit OCR status and are never treated as successfully extracted when OCR is unavailable.
+
+OCR is optional. Install `requirements-ocr.txt`, install the Tesseract executable separately, and set `OCR_ENABLED=true` in `.env`. Set `TESSERACT_CMD` if Tesseract is not on `PATH`; `OCR_LANGUAGE` defaults to `eng`. Without those dependencies, image-only PDFs return `503 ocr_unavailable` when OCR is enabled, or `422 ocr_required` when disabled. The text workflow remains available through `POST /api/workflow/process`.
 
 ---
 
