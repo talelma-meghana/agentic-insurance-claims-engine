@@ -106,6 +106,8 @@ $env:OPENAI_API_KEY="your-api-key"
 $env:GEMINI_API_KEY="your-api-key"
 ```
 
+The extractor validates the provider's JSON against a strict Pydantic schema, retries transient failures a bounded number of times, and falls back to regex extraction with an audit warning if the provider response is unavailable or invalid. Configure an OpenAI-compatible endpoint with `LLM_BASE_URL` and `LLM_MODEL`; `LLM_TIMEOUT_SECONDS` and `LLM_MAX_RETRIES` control bounded request behavior. Provider responses are not trusted as policy evidence.
+
 ### 3. Optional: email decision letters (SMTP + MCP)
 
 When SMTP is configured, every claim outcome (**approved**, **rejected**, or **HITL halt**) emails a notification to `EMAIL_NOTIFY_TO`.

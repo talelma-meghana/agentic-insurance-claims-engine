@@ -5,7 +5,7 @@ Pydantic schemas and state object definitions for the Claims Review Workflow.
 from __future__ import annotations
 from enum import Enum
 from typing import List, Optional, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictStr, field_validator
 from datetime import datetime, timezone
 
 
@@ -50,6 +50,63 @@ class ExtractedEntities(BaseModel):
     line_items: List[LineItem] = Field(default_factory=list)
     raw_amount_candidates: List[float] = Field(default_factory=list)
     raw_name_candidates: List[str] = Field(default_factory=list)
+
+
+class LLMExtractionLineItem(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    description: StrictStr = Field(min_length=1)
+    amount: StrictFloat = Field(ge=0, allow_inf_nan=False)
+
+
+class LLMExtractionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    claimant_name: Optional[StrictStr]
+    policy_number: Optional[StrictStr]
+    claim_amount: Optional[StrictFloat] = Field(..., ge=0, allow_inf_nan=False)
+    date_of_service: Optional[StrictStr]
+    provider_name: Optional[StrictStr]
+    diagnosis_code: Optional[StrictStr]
+    procedure_code: Optional[StrictStr]
+    line_items: List[LLMExtractionLineItem]
+    confidence: StrictFloat = Field(ge=0, le=1, allow_inf_nan=False)
+    warnings: List[StrictStr]
+
+    @field_validator(
+        "claimant_name",
+        "policy_number",
+        "date_of_service",
+        "provider_name",
+        "diagnosis_code",
+        "procedure_code",
+        mode="before",
+    )
+    @classmethod
+    def blank_values_are_missing(cls, value: Optional[str]) -> Optional[str]:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("date_of_service")
+    @classmethod
+    def validate_date_of_service(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        supported_formats = (
+            "%Y-%m-%d",
+            "%m/%d/%Y",
+            "%d/%m/%Y",
+            "%B %d, %Y",
+            "%b %d, %Y",
+        )
+        for date_format in supported_formats:
+            try:
+                datetime.strptime(value, date_format)
+                return value
+            except ValueError:
+                continue
+        raise ValueError("date_of_service must use a supported date format")
 
 
 class PolicyCitation(BaseModel):

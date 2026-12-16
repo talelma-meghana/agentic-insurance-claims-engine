@@ -5,18 +5,59 @@ candidate conflict detection, and confidence scoring.
 """
 
 from __future__ import annotations
-import os
 import json
+import logging
+import os
 import re
-from typing import Tuple, List, Optional, Dict, Any
-from src.models.schemas import ExtractedEntities, LineItem, ClaimState, AuditEntry, WorkflowStatus
+import time
 from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
 import httpx
+
+from src.models.schemas import (
+    AuditEntry,
+    ClaimState,
+    ExtractedEntities,
+    LineItem,
+    LLMExtractionResponse,
+    WorkflowStatus,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_llm_json(content: Any) -> Dict[str, Any]:
+    if isinstance(content, list):
+        content = "\n".join(
+            item.get("text", "")
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        )
+    if not isinstance(content, str):
+        raise ValueError("LLM response content must be text")
+
+    text = content.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        text = "\n".join(lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:])
+    object_start = text.find("{")
+    if object_start < 0:
+        raise ValueError("LLM response did not contain a JSON object")
+
+    parsed, _ = json.JSONDecoder().raw_decode(text[object_start:])
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM response JSON must be an object")
+    return parsed
+
 
 class ClaimEntityExtractor:
     """
     Hybrid entity extractor for healthcare & insurance claim documents.
     """
+
+    def __init__(self) -> None:
+        self._last_llm_error: Optional[str] = None
 
     POLICY_REGEX = re.compile(r'\b(POL-[A-Za-z0-9]{4,10})\b', re.IGNORECASE)
     DOLLAR_REGEX = re.compile(r'\$\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})?|\.[0-9]{2}|[0-9]+(?:\.[0-9]{2})?)')
@@ -180,80 +221,183 @@ class ClaimEntityExtractor:
 
     def try_llm_extract(self, raw_text: str) -> Optional[Tuple[ExtractedEntities, float, List[str]]]:
         """
-        Attempts structured entity extraction using OpenAI / LiteLLM API if OPENAI_API_KEY or LLM_API_KEY is configured in environment.
-        Returns None if no API key is set or if HTTP request fails.
+        Attempts validated structured extraction through an OpenAI-compatible API.
+        Returns None when no provider is configured or a bounded request attempt fails.
         """
+        self._last_llm_error = None
         api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("LLM_API_KEY") or os.environ.get("GEMINI_API_KEY")
         if not api_key:
-            return None  # Seamless fallback to heuristic engine
-
-        base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1")
-        model = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+            return None
 
         try:
-            prompt = f"""You are an enterprise medical insurance claim parser. Extract structured entities from the raw claim text below into a JSON object matching this schema:
-{{
-  "claimant_name": string or null,
-  "policy_number": string or null,
-  "claim_amount": number or null,
-  "date_of_service": string or null,
-  "provider_name": string or null,
-  "diagnosis_code": string or null,
-  "procedure_code": string or null,
-  "line_items": [{{"description": string, "amount": number}}],
-  "confidence": number (0.0 to 1.0),
-  "warnings": [string]
-}}
+            timeout_seconds = float(os.environ.get("LLM_TIMEOUT_SECONDS", "15"))
+            max_retries = int(os.environ.get("LLM_MAX_RETRIES", "2"))
+        except ValueError:
+            self._last_llm_error = "invalid LLM timeout or retry configuration"
+            return None
+        if not 0 < timeout_seconds <= 120 or not 0 <= max_retries <= 3:
+            self._last_llm_error = "LLM timeout or retry configuration is outside its allowed range"
+            return None
 
-Raw Claim Text:
+        base_url = os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        model = os.environ.get("LLM_MODEL", "gpt-4o-mini")
+        response_schema = json.dumps(LLMExtractionResponse.model_json_schema(), ensure_ascii=False)
+        prompt = f"""Extract claim facts from the document below. Return a JSON object conforming to this schema:
+{response_schema}
+
+Use null for values that are not explicitly supported by the document. Do not infer or invent missing claim information. Include every schema key. Confidence must be between 0 and 1 and reflect the evidence in the document.
+
+Claim document:
 {raw_text}
+"""
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.0,
+            "response_format": {"type": "json_object"},
+        }
+        error = "unknown provider error"
+        retryable = True
 
-Return ONLY valid JSON with no extra commentary."""
-            headers = {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json"
-            }
-            payload = {
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.0,
-                "response_format": {"type": "json_object"}
-            }
-
-            resp = httpx.post(f"{base_url}/chat/completions", headers=headers, json=payload, timeout=10.0)
-            if resp.status_code == 200:
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"]
-                parsed = json.loads(content)
-                
-                line_items = [LineItem(description=i.get("description", ""), amount=float(i.get("amount", 0))) for i in parsed.get("line_items", [])]
-                
-                entities = ExtractedEntities(
-                    claimant_name=parsed.get("claimant_name"),
-                    policy_number=parsed.get("policy_number"),
-                    claim_amount=float(parsed.get("claim_amount")) if parsed.get("claim_amount") is not None else None,
-                    date_of_service=parsed.get("date_of_service"),
-                    provider_name=parsed.get("provider_name"),
-                    diagnosis_code=parsed.get("diagnosis_code"),
-                    procedure_code=parsed.get("procedure_code"),
-                    line_items=line_items
+        for attempt in range(max_retries + 1):
+            try:
+                response = httpx.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 5.0)),
                 )
-                conf = float(parsed.get("confidence", 0.95))
-                warnings = parsed.get("warnings", [])
-                return entities, conf, warnings
-        except Exception:
-            pass  # Fall back to heuristic engine if API call fails
+                response.raise_for_status()
+                response_data = response.json()
+                content = response_data["choices"][0]["message"]["content"]
+                parsed = LLMExtractionResponse.model_validate(_parse_llm_json(content))
+                entities = ExtractedEntities(
+                    claimant_name=parsed.claimant_name,
+                    policy_number=parsed.policy_number,
+                    claim_amount=parsed.claim_amount,
+                    date_of_service=parsed.date_of_service,
+                    provider_name=parsed.provider_name,
+                    diagnosis_code=parsed.diagnosis_code,
+                    procedure_code=parsed.procedure_code,
+                    line_items=[
+                        LineItem(description=item.description, amount=item.amount)
+                        for item in parsed.line_items
+                    ],
+                )
+                return entities, parsed.confidence, parsed.warnings
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code
+                error = f"HTTP {status_code}"
+                retryable = status_code in {408, 429} or status_code >= 500
+            except httpx.RequestError as exc:
+                error = type(exc).__name__
+                retryable = True
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                error = f"invalid response ({type(exc).__name__})"
+                retryable = True
 
+            if not retryable or attempt == max_retries:
+                break
+            time.sleep(min(0.25 * (2 ** attempt), 1.0))
+
+        self._last_llm_error = error
+        logger.warning("LLM extraction failed after bounded retries: %s", error)
         return None
 
     def extract_with_provider_fallback(self, raw_text: str) -> Tuple[ExtractedEntities, float, List[str]]:
         """
         Tries LLM extraction first if API key configured, otherwise uses heuristic engine.
         """
+        heuristic_entities, heuristic_confidence, heuristic_warnings = self.extract(raw_text)
         llm_res = self.try_llm_extract(raw_text)
-        if llm_res is not None:
-            return llm_res
-        return self.extract(raw_text)
+        if llm_res is None:
+            if self._last_llm_error:
+                heuristic_warnings.append(
+                    f"LLM extraction failed ({self._last_llm_error}); heuristic fallback was used."
+                )
+            return heuristic_entities, heuristic_confidence, heuristic_warnings
+
+        llm_entities, llm_confidence, llm_warnings = llm_res
+        fields = (
+            "claimant_name",
+            "policy_number",
+            "claim_amount",
+            "date_of_service",
+            "provider_name",
+            "diagnosis_code",
+            "procedure_code",
+        )
+        conflicts = [
+            field
+            for field in fields
+            if getattr(llm_entities, field) is not None
+            and getattr(heuristic_entities, field) is not None
+            and not self._values_match(field, getattr(llm_entities, field), getattr(heuristic_entities, field))
+        ]
+        warnings = list(heuristic_warnings) + list(llm_warnings)
+        if conflicts:
+            warnings.append(
+                "LLM and heuristic values conflict for: " + ", ".join(conflicts) + ". Manual review is required."
+            )
+        if (
+            llm_entities.line_items
+            and heuristic_entities.line_items
+            and abs(
+                sum(item.amount for item in llm_entities.line_items)
+                - sum(item.amount for item in heuristic_entities.line_items)
+            ) > 1.0
+        ):
+            warnings.append("LLM and heuristic line-item totals conflict. Manual review is required.")
+
+        merged_entities = ExtractedEntities(
+            **{
+                field: getattr(llm_entities, field)
+                if getattr(llm_entities, field) is not None
+                else getattr(heuristic_entities, field)
+                for field in fields
+            },
+            line_items=llm_entities.line_items or heuristic_entities.line_items,
+            raw_amount_candidates=heuristic_entities.raw_amount_candidates,
+            raw_name_candidates=heuristic_entities.raw_name_candidates,
+        )
+
+        confidence = min(llm_confidence, heuristic_confidence)
+        missing_fields = [
+            field
+            for field in ("claimant_name", "policy_number", "claim_amount")
+            if getattr(merged_entities, field) is None
+        ]
+        if missing_fields:
+            warnings.append("Could not establish required claim fields: " + ", ".join(missing_fields) + ".")
+        if conflicts or missing_fields:
+            confidence = min(confidence, 0.65)
+
+        return merged_entities, max(0.1, round(confidence, 2)), list(dict.fromkeys(warnings))
+
+    @staticmethod
+    def _values_match(field: str, left: Any, right: Any) -> bool:
+        if field == "claim_amount":
+            return abs(float(left) - float(right)) <= 1.0
+        if field == "date_of_service":
+            date_formats = ("%Y-%m-%d", "%m/%d/%Y", "%d/%m/%Y", "%B %d, %Y", "%b %d, %Y")
+            parsed_dates = []
+            for value in (left, right):
+                parsed_date = None
+                for date_format in date_formats:
+                    try:
+                        parsed_date = datetime.strptime(value, date_format).date()
+                        break
+                    except ValueError:
+                        continue
+                parsed_dates.append(parsed_date)
+            if all(parsed_dates):
+                return parsed_dates[0] == parsed_dates[1]
+        normalized = re.sub(r"\W+", "", str(left).casefold())
+        return normalized == re.sub(r"\W+", "", str(right).casefold())
 
 
 def process_extraction_stage(state: ClaimState) -> ClaimState:
